@@ -1,12 +1,10 @@
 namespace PodSwitch.Core;
 
-public enum Mode { Steal, Ask }
 public enum Category { Media }
-public enum SwitchAction { None, Connect, Notify }
+public enum SwitchAction { None, Connect }
 
 public sealed record Config(
     bool Enabled,
-    Mode Mode,
     IReadOnlySet<Category> EnabledCategories,
     string? TargetDeviceId);
 
@@ -16,12 +14,14 @@ public sealed record PeerSettings(bool Enabled, string Host, int Port)
     public static PeerSettings Disabled { get; } = new(false, string.Empty, 8765);
 }
 
-public sealed record DeviceStatus(bool TargetPaired, bool TargetActiveOutput, bool NotificationPending);
+public sealed record DeviceStatus(bool TargetPaired, bool TargetActiveOutput);
+
+public sealed record PeerCheckResult(bool Success, string Message);
 
 public abstract record SwitchEvent
 {
     private SwitchEvent() { }
     public sealed record AudioStarted(Category Category) : SwitchEvent;
-    public sealed record UserAcceptedSwitch : SwitchEvent;
+    public sealed record SwitchHere : SwitchEvent;
     public sealed record AudioStopped : SwitchEvent;
 }

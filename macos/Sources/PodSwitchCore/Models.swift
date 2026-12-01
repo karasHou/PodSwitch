@@ -1,10 +1,5 @@
 import Foundation
 
-public enum Mode: String, Sendable, Codable, CaseIterable {
-    case steal = "STEAL"
-    case ask = "ASK"
-}
-
 public enum Category: String, Sendable, Codable, CaseIterable {
     case media = "MEDIA"
     case call = "CALL"
@@ -26,13 +21,11 @@ public struct PeerSettings: Sendable, Equatable {
 
 public struct Config: Sendable, Equatable {
     public var enabled: Bool
-    public var mode: Mode
     public var enabledCategories: Set<Category>
     public var targetDeviceId: String?
 
-    public init(enabled: Bool, mode: Mode, enabledCategories: Set<Category>, targetDeviceId: String?) {
+    public init(enabled: Bool, enabledCategories: Set<Category>, targetDeviceId: String?) {
         self.enabled = enabled
-        self.mode = mode
         self.enabledCategories = enabledCategories
         self.targetDeviceId = targetDeviceId
     }
@@ -41,23 +34,19 @@ public struct Config: Sendable, Equatable {
 public struct DeviceStatus: Sendable, Equatable {
     public var targetPaired: Bool
     public var targetActiveOutput: Bool
-    public var notificationPending: Bool
-
-    public init(targetPaired: Bool, targetActiveOutput: Bool, notificationPending: Bool) {
+    public init(targetPaired: Bool, targetActiveOutput: Bool) {
         self.targetPaired = targetPaired
         self.targetActiveOutput = targetActiveOutput
-        self.notificationPending = notificationPending
     }
 }
 
 public enum SwitchEvent: Sendable, Equatable {
     case audioStarted(Category)
-    case userAcceptedSwitch
+    case switchToThisDevice
     case audioStopped
 }
 
 public enum SwitchAction: Sendable, Equatable {
     case none
     case connect
-    case notify
 }

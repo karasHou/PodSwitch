@@ -3,282 +3,118 @@ import XCTest
 
 @MainActor
 final class CoordinatorTests: XCTestCase {
-
-    // MARK: - Fakes
-
     final class FakeMonitor: AudioMonitoring {
         weak var delegate: AudioMonitorDelegate?
-        private(set) var started = false
-        private(set) var stopped = false
-
+        var started = false
+        var stopped = false
         func start() { started = true }
         func stop() { stopped = true }
-
-        /// Drive an event as if CoreAudio reported it.
-        func emit(_ event: SwitchEvent) {
-            delegate?.audioMonitor(self, didEmit: event)
-        }
+        func emit(_ event: SwitchEvent) { delegate?.audioMonitor(self, didEmit: event) }
     }
 
-    /// Records connect attempts without performing a real connection.
     final class FakeBluetooth: BluetoothConnecting, @unchecked Sendable {
         var paired = true
         var active = false
-        private(set) var connectCount = 0
-
+        var connectCount = 0
         func isActiveOutput(deviceId: String) -> Bool { active }
         func isPaired(deviceId: String) -> Bool { paired }
-        func connect(deviceId: String) {
-            connectCount += 1
-        }
-    }
-
-    final class FakeNotifier: Notifying {
-        private(set) var promptCount = 0
-
-        func showSwitchPrompt() { promptCount += 1 }
+        func connect(deviceId: String) { connectCount += 1 }
     }
 
     final class FakeSettings: SettingsStore, PeerSettingsProviding {
         var config: Config
         var peerSettings: PeerSettings
-        init(_ config: Config, peerSettings: PeerSettings = PeerSettings()) {
-            self.config = config
-            self.peerSettings = peerSettings
+        init(enabled: Bool = true, peerEnabled: Bool = false, host: String = "windows.example.ts.net") {
+            config = Config(enabled: enabled, enabledCategories: [.media], targetDeviceId: "headphones")
+            peerSettings = PeerSettings(enabled: peerEnabled, host: host)
         }
     }
 
     actor FakePeer: PeerSwitching {
+        let release: PeerCheckResult
         private(set) var releaseCount = 0
-        func releasePeer(host: String, port: UInt16) async -> Bool {
+        init(release: PeerCheckResult = .success) { self.release = release }
+        func releasePeer(host: String, port: UInt16) async -> PeerCheckResult {
             releaseCount += 1
-            return true
+            return release
         }
         func checkPeer(host: String, port: UInt16) async -> Bool { true }
     }
 
-    private func makeConfig(
-        enabled: Bool = true,
-        mode: Mode = .steal,
-        target: String? = "aa-bb-cc-dd-ee-ff"
-    ) -> Config {
-        Config(
-            enabled: enabled,
-            mode: mode,
-            enabledCategories: [.media],
-            targetDeviceId: target
-        )
-    }
-
-    private func makeCoordinator(
-        config: Config,
-        bluetooth: FakeBluetooth
-    ) -> (Coordinator, FakeMonitor, FakeNotifier, FakeSettings) {
+    func testMonitorLifecycleAndAutomaticSwitch() {
         let monitor = FakeMonitor()
-        let notifier = FakeNotifier()
-        let settings = FakeSettings(config)
-        let coordinator = Coordinator(
-            monitor: monitor,
-            bluetooth: bluetooth,
-            notifier: notifier,
-            settings: settings
-        )
-        return (coordinator, monitor, notifier, settings)
-    }
-
-    // MARK: - Lifecycle
-
-    func testStartAndStopForwardToMonitor() {
-        let (coordinator, monitor, _, _) = makeCoordinator(
-            config: makeConfig(),
-            bluetooth: FakeBluetooth()
-        )
+        let bluetooth = FakeBluetooth()
+        let settings = FakeSettings()
+        let coordinator = Coordinator(monitor: monitor, bluetooth: bluetooth, settings: settings)
         coordinator.start()
+        monitor.emit(.audioStarted(.media))
         coordinator.stop()
         XCTAssertTrue(monitor.started)
         XCTAssertTrue(monitor.stopped)
+        XCTAssertEqual(bluetooth.connectCount, 1)
     }
 
-    func testInitWiresDelegate() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, _, _) = makeCoordinator(config: makeConfig(), bluetooth: bt)
-        withExtendedLifetime(coordinator) {
-            XCTAssertNotNil(monitor.delegate)
-        }
+    func testManualSwitchWithoutPeerReportsError() {
+        let bluetooth = FakeBluetooth()
+        let coordinator = Coordinator(monitor: FakeMonitor(), bluetooth: bluetooth, settings: FakeSettings())
+        var error: String?
+        coordinator.onManualSwitchFailure = { error = $0 }
+        coordinator.handle(.switchToThisDevice)
+        XCTAssertNotNil(error)
+        XCTAssertEqual(bluetooth.connectCount, 0)
     }
 
-    // MARK: - Connect dispatch
-
-    func testStealAudioStartedConnects() {
-        let bt = FakeBluetooth()
-        bt.paired = true
-        bt.active = false
-        let (coordinator, monitor, notifier, _) = makeCoordinator(config: makeConfig(mode: .steal), bluetooth: bt)
-        withExtendedLifetime(coordinator) {
-            monitor.emit(.audioStarted(.media))
-        }
-        XCTAssertEqual(bt.connectCount, 1)
-        XCTAssertEqual(notifier.promptCount, 0)
-    }
-
-    func testAlreadyActiveDoesNotConnect() {
-        let bt = FakeBluetooth()
-        bt.active = true
-        let (coordinator, monitor, notifier, _) = makeCoordinator(config: makeConfig(mode: .steal), bluetooth: bt)
-        withExtendedLifetime(coordinator) {
-            monitor.emit(.audioStarted(.media))
-        }
-        XCTAssertEqual(bt.connectCount, 0)
-        XCTAssertEqual(notifier.promptCount, 0)
-    }
-
-    func testNotPairedDoesNotConnectOnAudioStarted() {
-        let bt = FakeBluetooth()
-        bt.paired = false
-        let (coordinator, monitor, notifier, _) = makeCoordinator(config: makeConfig(mode: .steal), bluetooth: bt)
-        withExtendedLifetime(coordinator) {
-            monitor.emit(.audioStarted(.media))
-        }
-        XCTAssertEqual(bt.connectCount, 0)
-    }
-
-    func testPeerModeOverridesAskAndSwitchesWithoutPrompt() async {
-        let bt = FakeBluetooth()
-        let monitor = FakeMonitor()
-        let notifier = FakeNotifier()
-        let settings = FakeSettings(
-            makeConfig(mode: .ask),
-            peerSettings: PeerSettings(enabled: true, host: "windows-pc.example.ts.net")
-        )
+    func testManualSwitchWithAutomaticDisabledReleasesPeerThenConnects() async {
+        let bluetooth = FakeBluetooth()
         let peer = FakePeer()
-        let coordinator = Coordinator(
-            monitor: monitor,
-            bluetooth: bt,
-            peer: peer,
-            notifier: notifier,
-            settings: settings
-        )
-
-        monitor.emit(.audioStarted(.media))
-        try? await Task.sleep(for: .milliseconds(50))
-
+        let settings = FakeSettings(enabled: false, peerEnabled: true)
+        let coordinator = Coordinator(monitor: FakeMonitor(), bluetooth: bluetooth, peer: peer, settings: settings)
+        coordinator.handle(.audioStarted(.media))
+        coordinator.handle(.switchToThisDevice)
+        for _ in 0..<50 {
+            if bluetooth.connectCount == 1 { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         let releaseCount = await peer.releaseCount
         XCTAssertEqual(releaseCount, 1)
-        XCTAssertEqual(bt.connectCount, 1)
-        XCTAssertEqual(notifier.promptCount, 0)
-        XCTAssertFalse(coordinator.notificationPending)
+        XCTAssertEqual(bluetooth.connectCount, 1)
     }
 
-    // MARK: - Notify dispatch & pending stacking
-
-    func testAskAudioStartedNotifiesAndSetsPending() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, notifier, _) = makeCoordinator(config: makeConfig(mode: .ask), bluetooth: bt)
-        monitor.emit(.audioStarted(.media))
-        XCTAssertEqual(notifier.promptCount, 1)
-        XCTAssertTrue(coordinator.notificationPending)
-    }
-
-    func testAskSecondAudioStartedDoesNotStackNotifications() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, notifier, _) = makeCoordinator(config: makeConfig(mode: .ask), bluetooth: bt)
-        withExtendedLifetime(coordinator) {
-            monitor.emit(.audioStarted(.media))
-            monitor.emit(.audioStarted(.media))
+    func testManualSwitchReportsPeerFailureWithoutConnecting() async {
+        let failures: [(PeerCheckResult, String)] = [
+            (.timedOut, "Test connection"),
+            (.releaseFailed(.bluetooth), "在那台电脑的蓝牙设置里断开耳机")
+        ]
+        for (failure, nextStep) in failures {
+            let bluetooth = FakeBluetooth()
+            let peer = FakePeer(release: failure)
+            let settings = FakeSettings(peerEnabled: true)
+            let coordinator = Coordinator(monitor: FakeMonitor(), bluetooth: bluetooth, peer: peer, settings: settings)
+            var error: String?
+            coordinator.onManualSwitchFailure = { error = $0 }
+            coordinator.handle(.switchToThisDevice)
+            for _ in 0..<50 {
+                if error != nil { break }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(error?.contains(nextStep) == true)
+            XCTAssertEqual(bluetooth.connectCount, 0)
         }
-        XCTAssertEqual(notifier.promptCount, 1)
     }
 
-    func testSuccessfulConnectClearsPending() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, _, _) = makeCoordinator(config: makeConfig(mode: .ask), bluetooth: bt)
-        monitor.emit(.audioStarted(.media))
-        XCTAssertTrue(coordinator.notificationPending)
-        coordinator.handle(.userAcceptedSwitch)
-        XCTAssertEqual(bt.connectCount, 1)
-        XCTAssertFalse(coordinator.notificationPending)
-    }
-
-    func testNotifyAgainAfterPendingCleared() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, notifier, _) = makeCoordinator(config: makeConfig(mode: .ask), bluetooth: bt)
-        monitor.emit(.audioStarted(.media))
-        coordinator.handle(.userAcceptedSwitch)
-        monitor.emit(.audioStarted(.media))
-        XCTAssertEqual(notifier.promptCount, 2)
-    }
-
-    // MARK: - UserAcceptedSwitch
-
-    func testUserAcceptedNotPairedDoesNotConnect() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, _, _) = makeCoordinator(config: makeConfig(mode: .ask), bluetooth: bt)
-        monitor.emit(.audioStarted(.media))
-        XCTAssertTrue(coordinator.notificationPending)
-        bt.paired = false
-        coordinator.handle(.userAcceptedSwitch)
-        XCTAssertEqual(bt.connectCount, 0)
-        XCTAssertTrue(coordinator.notificationPending)
-    }
-
-    func testUserAcceptedAlreadyActiveDoesNothing() {
-        let bt = FakeBluetooth()
-        bt.active = true
-        let coordinator = Coordinator(
-            monitor: FakeMonitor(),
-            bluetooth: bt,
-            notifier: FakeNotifier(),
-            settings: FakeSettings(makeConfig(mode: .ask))
-        )
-        coordinator.handle(.userAcceptedSwitch)
-        XCTAssertEqual(bt.connectCount, 0)
-    }
-
-    func testUserAcceptedPairedNotActiveConnectsAndClearsPending() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, _, _) = makeCoordinator(config: makeConfig(mode: .ask), bluetooth: bt)
-        monitor.emit(.audioStarted(.media))
-        XCTAssertTrue(coordinator.notificationPending)
-        coordinator.handle(.userAcceptedSwitch)
-        XCTAssertEqual(bt.connectCount, 1)
-        XCTAssertFalse(coordinator.notificationPending)
-    }
-
-    // MARK: - None dispatch
-
-    func testDisabledEmitsNothing() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, notifier, _) = makeCoordinator(
-            config: makeConfig(enabled: false, mode: .steal),
-            bluetooth: bt
-        )
-        withExtendedLifetime(coordinator) {
-            monitor.emit(.audioStarted(.media))
-        }
-        XCTAssertEqual(bt.connectCount, 0)
-        XCTAssertEqual(notifier.promptCount, 0)
-    }
-
-    func testNilTargetEmitsNothing() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, notifier, _) = makeCoordinator(
-            config: makeConfig(mode: .steal, target: nil),
-            bluetooth: bt
-        )
-        withExtendedLifetime(coordinator) {
-            monitor.emit(.audioStarted(.media))
-        }
-        XCTAssertEqual(bt.connectCount, 0)
-        XCTAssertEqual(notifier.promptCount, 0)
-    }
-
-    func testAudioStoppedEmitsNothing() {
-        let bt = FakeBluetooth()
-        let (coordinator, monitor, notifier, _) = makeCoordinator(config: makeConfig(mode: .ask), bluetooth: bt)
-        monitor.emit(.audioStarted(.media))
-        let pendingBefore = coordinator.notificationPending
-        monitor.emit(.audioStopped)
-        XCTAssertEqual(bt.connectCount, 0)
-        XCTAssertEqual(coordinator.notificationPending, pendingBefore)
+    func testLegacyAskPreferenceDoesNotSuppressAutomaticSwitch() {
+        let suite = "PodSwitchTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("ASK", forKey: "podswitch.mode")
+        defaults.set(false, forKey: "podswitch.enabled")
+        defaults.set("headphones", forKey: "podswitch.target.address")
+        let settings = Settings(defaults: defaults)
+        XCTAssertFalse(settings.config.enabled)
+        var config = settings.config
+        config.enabled = true
+        settings.config = config
+        XCTAssertEqual(SwitchEngine.decide(event: .audioStarted(.media), config: settings.config,
+                                           status: DeviceStatus(targetPaired: true, targetActiveOutput: false)), .connect)
     }
 }

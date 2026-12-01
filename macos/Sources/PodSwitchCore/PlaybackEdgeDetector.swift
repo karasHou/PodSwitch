@@ -98,15 +98,6 @@ final class PlaybackEdgeDetector {
         runningChanged(runningNow)
     }
 
-    /// Establish the initial state without emitting a start.
-    func prime(running: Bool) {
-        stopScheduler.cancel()
-        sustainScheduler.cancel()
-        routingChanged = false
-        deviceRunning = running
-        isPlaying = running
-    }
-
     /// Return to idle and drop any pending work.
     func reset() {
         stopScheduler.cancel()

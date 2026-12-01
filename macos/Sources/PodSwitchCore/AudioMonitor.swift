@@ -17,18 +17,18 @@ public final class AudioMonitor: AudioMonitoring {
 
     private var lastProcessPlaying = false
     private var lastNowPlaying = false
-    private var lastNowPlayingHasSession = false
-    private var nowPlayingAvailable = false
 
     /// macOS 14+ process signal, when active.
     @available(macOS 14.0, *)
     private var processSignal: ProcessPlaybackSignal? { processSignalBox as? ProcessPlaybackSignal }
 
-    /// Combined playback state: MediaRemote when a media session is active, else
-    /// the broad process-output signal.
+    /// A paused media session can coexist with audio from another process.
     private func combinedPlaying() -> Bool {
-        if nowPlayingAvailable && lastNowPlayingHasSession { return lastNowPlaying }
-        return lastProcessPlaying
+        Self.combinedPlaying(process: lastProcessPlaying, nowPlaying: lastNowPlaying)
+    }
+
+    static func combinedPlaying(process: Bool, nowPlaying: Bool) -> Bool {
+        process || nowPlaying
     }
 
     private func recomputeCombined() {
@@ -100,21 +100,25 @@ public final class AudioMonitor: AudioMonitoring {
 
             if let adapter = Self.locateAdapter() {
                 let np = NowPlayingSignal(scriptPath: adapter.script, frameworkPath: adapter.framework)
-                np.onChange = { [weak self] playing, hasSession in
-                    self?.lastNowPlaying = playing
-                    self?.lastNowPlayingHasSession = hasSession
-                    self?.recomputeCombined()
+                np.onChange = { [weak self] playing, _ in
+                    guard let self else { return }
+                    let playbackStarted = playing && !self.lastNowPlaying
+                    self.lastNowPlaying = playing
+                    // A media start remains meaningful when another process is already outputting.
+                    if playbackStarted && self.detector.isPlaying {
+                        self.delegate?.audioMonitor(self, didEmit: .audioStarted(.media))
+                    }
+                    self.recomputeCombined()
                 }
                 np.onUnavailable = { [weak self] in
-                    self?.nowPlayingAvailable = false
+                    self?.lastNowPlaying = false
                     self?.recomputeCombined()
                 }
                 nowPlaying = np
-                nowPlayingAvailable = true
                 np.start()
             }
 
-            detector.prime(running: combinedPlaying())
+            detector.runningChanged(combinedPlaying())
         } else {
             let systemObject = AudioObjectID(kAudioObjectSystemObject)
             AudioObjectAddPropertyListenerBlock(
@@ -124,7 +128,7 @@ public final class AudioMonitor: AudioMonitoring {
                 listenerBlock
             )
             attachToCurrentDefaultDevice()
-            detector.prime(running: readIsRunning(on: defaultDeviceID))
+            detector.runningChanged(readIsRunning(on: defaultDeviceID))
         }
     }
 
@@ -136,7 +140,8 @@ public final class AudioMonitor: AudioMonitoring {
 
         nowPlaying?.stop()
         nowPlaying = nil
-        nowPlayingAvailable = false
+        lastNowPlaying = false
+        lastProcessPlaying = false
 
         if #available(macOS 14.0, *), let signal = processSignal {
             signal.stop()
@@ -151,6 +156,13 @@ public final class AudioMonitor: AudioMonitoring {
             )
             detachFromCurrentDefaultDevice()
             defaultDeviceID = AudioObjectID(kAudioObjectUnknown)
+        }
+    }
+
+    /// Re-evaluate audio already playing when the user enables automatic switching.
+    public func checkCurrentPlayback() {
+        if detector.isPlaying {
+            delegate?.audioMonitor(self, didEmit: .audioStarted(.media))
         }
     }
 

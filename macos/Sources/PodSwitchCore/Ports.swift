@@ -24,23 +24,13 @@ public protocol BluetoothHandoff: BluetoothConnecting {
 }
 
 public protocol PeerSwitching: Sendable {
-    func releasePeer(host: String, port: UInt16) async -> Bool
+    func releasePeer(host: String, port: UInt16) async -> PeerCheckResult
     func checkPeer(host: String, port: UInt16) async -> Bool
 }
 
 @MainActor
 public protocol PeerSettingsProviding: AnyObject {
     var peerSettings: PeerSettings { get set }
-}
-
-@MainActor
-public protocol Notifying: AnyObject {
-    func showSwitchPrompt()
-}
-
-@MainActor
-public protocol SwitchFailureNotifying: AnyObject {
-    func showSwitchFailure(_ message: String)
 }
 
 @MainActor

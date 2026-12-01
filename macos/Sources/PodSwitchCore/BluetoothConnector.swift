@@ -56,6 +56,9 @@ public struct BluetoothConnector: BluetoothHandoff {
             let checks = Int(Self.attemptTimeout / Self.pollInterval)
             for _ in 0..<checks {
                 if isActiveOutput(deviceId: deviceId) { return true }
+                if device.isConnected(), let name = device.name {
+                    setDefaultOutput(named: name)
+                }
                 try? await Task.sleep(for: .milliseconds(400))
             }
         }
@@ -85,6 +88,52 @@ public struct BluetoothConnector: BluetoothHandoff {
             .replacingOccurrences(of: "-", with: "")
     }
 
+    /// A Bluetooth connection does not necessarily make the device the system output.
+    private func setDefaultOutput(named targetName: String) {
+        var devicesAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(system, &devicesAddress, 0, nil, &size) == noErr, size > 0 else { return }
+        var devices = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.stride)
+        guard AudioObjectGetPropertyData(system, &devicesAddress, 0, nil, &size, &devices) == noErr else { return }
+        let matches = devices.filter { id in
+            guard let name = audioDeviceName(id), name.caseInsensitiveCompare(targetName) == .orderedSame else { return false }
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var outputSize: UInt32 = 0
+            return AudioObjectGetPropertyDataSize(id, &address, 0, nil, &outputSize) == noErr && outputSize > 0
+        }
+        // Avoid selecting a different device when multiple output devices share the name.
+        guard matches.count == 1, var deviceID = matches.first else { return }
+        var defaultAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectSetPropertyData(system, &defaultAddress, 0, nil, UInt32(MemoryLayout<AudioObjectID>.size), &deviceID)
+    }
+
+    private func audioDeviceName(_ deviceID: AudioObjectID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size = UInt32(MemoryLayout<CFString?>.size)
+        var name: CFString?
+        let status = withUnsafeMutablePointer(to: &name) {
+            AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, $0)
+        }
+        return status == noErr ? name as String? : nil
+    }
+
     private func currentDefaultOutputName() -> String? {
         var deviceID = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
@@ -97,16 +146,6 @@ public struct BluetoothConnector: BluetoothHandoff {
             AudioObjectID(kAudioObjectSystemObject), &deviceAddress, 0, nil, &size, &deviceID
         ) == noErr, deviceID != AudioObjectID(kAudioObjectUnknown) else { return nil }
 
-        var nameAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var nameSize = UInt32(MemoryLayout<CFString?>.size)
-        var name: CFString?
-        let status = withUnsafeMutablePointer(to: &name) { pointer in
-            AudioObjectGetPropertyData(deviceID, &nameAddress, 0, nil, &nameSize, pointer)
-        }
-        return status == noErr ? name as String? : nil
+        return audioDeviceName(deviceID)
     }
 }

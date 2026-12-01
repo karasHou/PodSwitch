@@ -7,24 +7,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let settings = Settings()
     private let bluetooth = BluetoothConnector()
-    private let notifier = NotificationManager()
     private let monitor = AudioMonitor()
     private var coordinator: Coordinator!
     private var peerServer: PeerSwitchServer!
     private var peerFields: [Int: NSTextField] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        coordinator = Coordinator(monitor: monitor, bluetooth: bluetooth, notifier: notifier, settings: settings)
+        coordinator = Coordinator(monitor: monitor, bluetooth: bluetooth, settings: settings)
+        coordinator.onManualSwitchFailure = { message in
+            let alert = NSAlert()
+            alert.messageText = "耳机切换失败"
+            alert.alertStyle = .warning
+            alert.informativeText = message
+            alert.runModal()
+        }
         peerServer = PeerSwitchServer(peerHostProvider: { [weak settings] in
             settings?.peerSettings.host ?? ""
         }) { [weak self] in
-            guard let self, let target = self.settings.config.targetDeviceId else { return false }
-            return await self.bluetooth.disconnectAndWait(deviceId: target)
+            guard let self, let target = self.settings.config.targetDeviceId else { return .noTarget }
+            if await self.bluetooth.disconnectAndWait(deviceId: target) { return nil }
+            return self.bluetooth.isPaired(deviceId: target) ? .bluetooth : .noTarget
         }
         peerServer.onStateChange = { [weak self] in self?.rebuildMenu() }
         refreshPeerServer()
-        notifier.onAccept = { [weak self] in self?.coordinator.handle(.userAcceptedSwitch) }
-
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = Self.menuBarImage()
         coordinator.start()
@@ -51,21 +56,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func rebuildMenu() {
         let config = settings.config
         let menu = NSMenu()
-        let enabled = NSMenuItem(title: "Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
+        let enabled = NSMenuItem(title: "Automatic switching", action: #selector(toggleEnabled), keyEquivalent: "")
         enabled.target = self
         enabled.state = config.enabled ? .on : .off
         menu.addItem(enabled)
-        menu.addItem(.separator())
-
-        for (title, mode, selector) in [
-            ("Steal (switch automatically)", Mode.steal, #selector(selectSteal)),
-            ("Ask (notify me first)", Mode.ask, #selector(selectAsk))
-        ] {
-            let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
-            item.target = self
-            item.state = config.mode == mode ? .on : .off
-            menu.addItem(item)
-        }
+        let switchNow = NSMenuItem(title: "Switch to this device", action: #selector(switchToThisDevice), keyEquivalent: "")
+        switchNow.target = self
+        menu.addItem(switchNow)
 
         menu.addItem(.separator())
         let submenu = NSMenu()
@@ -114,21 +111,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var config = settings.config
         config.enabled.toggle()
         settings.config = config
+        if config.enabled { monitor.checkCurrentPlayback() }
         rebuildMenu()
     }
 
-    @objc private func selectSteal() {
-        var config = settings.config
-        config.mode = .steal
-        settings.config = config
-        rebuildMenu()
-    }
-
-    @objc private func selectAsk() {
-        var config = settings.config
-        config.mode = .ask
-        settings.config = config
-        rebuildMenu()
+    @objc private func switchToThisDevice() {
+        coordinator.handle(.switchToThisDevice)
     }
 
     @objc private func selectDevice(_ sender: NSMenuItem) {

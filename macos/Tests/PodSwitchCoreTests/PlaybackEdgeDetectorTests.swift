@@ -208,32 +208,6 @@ final class PlaybackEdgeDetectorTests: XCTestCase {
         XCTAssertFalse(sustainScheduler.hasPending)
     }
 
-    // MARK: - prime / reset
-
-    func testPrimeRunningSetsPlayingWithoutEmitting() {
-        detector.prime(running: true)
-        XCTAssertEqual(started, 0)
-        XCTAssertTrue(detector.isPlaying)
-        XCTAssertFalse(stopScheduler.hasPending)
-        XCTAssertFalse(sustainScheduler.hasPending)
-    }
-
-    func testPrimeIdleLeavesDetectorIdle() {
-        detector.prime(running: false)
-        XCTAssertEqual(started, 0)
-        XCTAssertFalse(detector.isPlaying)
-    }
-
-    func testPrimeCancelsPendingWork() {
-        detector.runningChanged(true)
-        detector.runningChanged(false)
-        detector.deviceChanged(runningNow: true)
-        XCTAssertTrue(sustainScheduler.hasPending)
-        detector.prime(running: true)
-        XCTAssertFalse(stopScheduler.hasPending)
-        XCTAssertFalse(sustainScheduler.hasPending)
-    }
-
     func testResetReturnsToIdleAndDropsPendingWork() {
         detector.runningChanged(true)
         detector.runningChanged(false)

@@ -7,13 +7,13 @@ import Darwin
 public final class PeerSwitchServer {
     private var listener: NWListener?
     private let peerHostProvider: () -> String
-    private let releaseHandler: () async -> Bool
+    private let releaseHandler: () async -> PeerReleaseFailure?
     public private(set) var isRunning = false
     public private(set) var lastError: String?
     public var onStateChange: (() -> Void)?
     private var releaseInProgress = false
 
-    public init(peerHostProvider: @escaping () -> String, releaseHandler: @escaping () async -> Bool) {
+    public init(peerHostProvider: @escaping () -> String, releaseHandler: @escaping () async -> PeerReleaseFailure?) {
         self.peerHostProvider = peerHostProvider
         self.releaseHandler = releaseHandler
     }
@@ -32,10 +32,12 @@ public final class PeerSwitchServer {
         do {
             let server = try NWListener(using: parameters)
             server.newConnectionHandler = { [weak self] connection in
+                guard let self else { connection.cancel(); return }
                 connection.start(queue: .global(qos: .userInitiated))
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
-                    Task { @MainActor [weak self] in
-                        await self?.handle(data ?? Data(), remoteEndpoint: connection.endpoint, connection: connection)
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
+                    guard let self else { connection.cancel(); return }
+                    Task { @MainActor in
+                        await self.handle(data ?? Data(), remoteEndpoint: connection.endpoint, connection: connection)
                     }
                 }
             }
@@ -96,21 +98,22 @@ public final class PeerSwitchServer {
 
         if method == "POST", path == "/api/release" {
             guard !releaseInProgress else {
-                send(status: "409 Conflict", success: false, on: connection)
+                send(status: "409 Conflict", success: false, failure: .busy, on: connection)
                 return
             }
             releaseInProgress = true
-            let released = await releaseHandler()
+            let failure = await releaseHandler()
             releaseInProgress = false
-            send(status: released ? "200 OK" : "409 Conflict", success: released, on: connection)
+            send(status: failure == nil ? "200 OK" : "409 Conflict", success: failure == nil, failure: failure, on: connection)
             return
         }
 
         send(status: "404 Not Found", success: false, on: connection)
     }
 
-    private func send(status: String, success: Bool, on connection: NWConnection) {
-        let body = "{\"success\":\(success ? "true" : "false")}"
+    private func send(status: String, success: Bool, failure: PeerReleaseFailure? = nil, on connection: NWConnection) {
+        let reason = failure.map { ",\"reason\":\"\($0.rawValue)\"" } ?? ""
+        let body = "{\"success\":\(success ? "true" : "false")\(reason)}"
         let response = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
         connection.send(content: response.data(using: .utf8), completion: .contentProcessed { _ in
             connection.cancel()

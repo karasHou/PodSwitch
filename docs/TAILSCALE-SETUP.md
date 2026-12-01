@@ -64,10 +64,12 @@ On macOS, allow incoming connections for PodSwitch if the macOS application fire
 3. A successful test means the peer service is reachable and the source IP matches the configured peer MagicDNS address.
 4. HTTP 403 means the receiving computer's Peer MagicDNS field does not resolve to the requester's Tailscale IPv4 address.
 5. HTTP 401 means the other computer is still running the old Token-authenticated version; update both computers.
-6. Start audio on Mac. Windows should release the XM3 before Mac connects.
-7. Start audio on Windows. Mac should release the XM3 before Windows connects.
+6. Select **Switch to this device** on either computer. The other computer should release the XM3 before the selected computer connects.
+7. Turn on **Automatic switching**, then start audio on Mac and Windows in turn. The other computer should release the XM3 before the playing computer connects.
 
-The test endpoint checks reachability and peer identity. It does not disconnect the headphones.
+The test endpoint checks reachability and peer identity. It does not disconnect the headphones. Manual switching remains available when automatic switching is off; cross-device switching must be enabled and configured on both computers.
+
+If a manual switch fails, follow the step in the error message. A connection timeout calls for checking Tailscale and running **Test connection**. A release error calls for checking the target headphones or disconnecting them on the other computer. If the other computer already released the headphones, use the Bluetooth settings on this computer to reconnect them.
 
 ## Safety behaviour
 

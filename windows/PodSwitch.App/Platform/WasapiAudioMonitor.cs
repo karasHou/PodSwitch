@@ -1,196 +1,268 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 using PodSwitch.Core;
 
 namespace PodSwitch.App.Platform;
 
-/// <summary>Detects "any audio playing" on the default render device via WASAPI audio-session events.</summary>
-internal sealed class WasapiAudioMonitor : IAudioMonitor, IMMNotificationClient
+/// <summary>Tracks active sessions on the default render device outside the UI and Core Audio callbacks.</summary>
+internal sealed class WasapiAudioMonitor : IAudioMonitor
 {
-    private const int StopDebounceMs = 750;
-
-    private readonly MMDeviceEnumerator _enumerator = new();
-    private readonly object _gate = new();
-    private readonly List<SessionHandler> _handlers = new();
-
-    private SynchronizationContext? _ctx;
-    private Action<SwitchEvent>? _onEvent;
-    private MMDevice? _device;
-    private AudioSessionManager? _sessionManager;
-    private System.Threading.Timer? _stopTimer;
-    private bool _isPlaying;
-    private bool _started;
+    // TrayApp owns Start and Stop on the UI thread. It never waits for WASAPI to finish.
+    private Worker? _worker;
 
     public void Start(Action<SwitchEvent> onEvent)
     {
-        lock (_gate)
-        {
-            if (_started) return;
-            _started = true;
-            _onEvent = onEvent;
-            _ctx = SynchronizationContext.Current
-                ?? throw new InvalidOperationException(
-                    "WasapiAudioMonitor.Start must run on a thread with a WinForms SynchronizationContext.");
-            try { _enumerator.RegisterEndpointNotificationCallback(this); } catch { }
-            AttachToDefaultDevice();
-            _isPlaying = AnySessionActive();
-        }
+        if (_worker is not null) return;
+        var worker = new Worker(onEvent);
+        _worker = worker;
+        worker.Start();
     }
+
+    public void NotifyIfPlaying() => _worker?.NotifyIfPlaying();
 
     public void Stop()
     {
-        lock (_gate)
+        var worker = _worker;
+        _worker = null;
+        worker?.Stop();
+    }
+
+    private sealed class Worker(Action<SwitchEvent> onEvent) : IMMNotificationClient, IAudioSessionEventsHandler
+    {
+        private const int StopDebounceMs = 750;
+
+        private readonly AutoResetEvent _wake = new(initialState: true);
+        private readonly ConcurrentQueue<(object Manager, IAudioSessionControl Session)> _newSessions = new();
+        private readonly List<(string Id, AudioSessionControl Control)> _sessions = new();
+        private int _stopped;
+        private int _refreshEndpoint = 1;
+        private int _notifyIfPlaying;
+
+        // These fields and all WASAPI operations belong to the MTA worker.
+        private MMDevice? _device;
+        private AudioSessionManager? _sessionManager;
+        private bool _isPlaying;
+        private long? _stopAudioAt;
+
+        public void Start()
         {
-            if (!_started) return;
-            _started = false;
-            _stopTimer?.Dispose();
-            _stopTimer = null;
+            var thread = new Thread(Run) { IsBackground = true, Name = "PodSwitch audio monitor" };
+            thread.SetApartmentState(ApartmentState.MTA);
+            thread.Start();
+        }
+
+        public void Stop()
+        {
+            Volatile.Write(ref _stopped, 1);
+            Wake();
+        }
+
+        public void NotifyIfPlaying()
+        {
+            Interlocked.Exchange(ref _notifyIfPlaying, 1);
+            Wake();
+        }
+
+        private void Run()
+        {
+            try
+            {
+                using var enumerator = new MMDeviceEnumerator();
+                var watchingEndpoint = false;
+                try
+                {
+                    try
+                    {
+                        enumerator.RegisterEndpointNotificationCallback(this);
+                        watchingEndpoint = true;
+                    }
+                    catch (COMException ex)
+                    {
+                        Trace.TraceWarning("Could not watch default audio endpoint changes: {0}", ex.Message);
+                    }
+                    while (Volatile.Read(ref _stopped) == 0)
+                    {
+                        var wait = _stopAudioAt is long due
+                            ? (int)Math.Max(0, due - Environment.TickCount64)
+                            : Timeout.Infinite;
+                        _wake.WaitOne(wait);
+                        if (Volatile.Read(ref _stopped) != 0) break;
+
+                        var notify = Interlocked.Exchange(ref _notifyIfPlaying, 0) != 0;
+                        if (Interlocked.Exchange(ref _refreshEndpoint, 0) != 0 || (notify && _sessionManager is null))
+                            AttachToDefaultDevice(enumerator);
+
+                        while (Volatile.Read(ref _stopped) == 0 && _newSessions.TryDequeue(out var entry))
+                        {
+                            if (ReferenceEquals(entry.Manager, _sessionManager))
+                                TryAddSession(new AudioSessionControl(entry.Session));
+                        }
+
+                        UpdatePlaying(AnySessionActive(), notify);
+                    }
+                }
+                finally
+                {
+                    DetachSessions();
+                    if (watchingEndpoint) enumerator.UnregisterEndpointNotificationCallback(this);
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError("WASAPI monitor stopped: {0}", ex);
+            }
+            finally
+            {
+                Volatile.Write(ref _stopped, 1);
+                _wake.Dispose();
+            }
+        }
+
+        private void AttachToDefaultDevice(MMDeviceEnumerator enumerator)
+        {
             DetachSessions();
-            try { _enumerator.UnregisterEndpointNotificationCallback(this); } catch { }
-            _onEvent = null;
-        }
-    }
-
-    private void AttachToDefaultDevice()
-    {
-        DetachSessions();
-        try
-        {
-            if (!_enumerator.HasDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia)) return;
-            _device = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            _sessionManager = _device.AudioSessionManager;
-            _sessionManager.OnSessionCreated += OnSessionCreated;
-
-            var sessions = _sessionManager.Sessions;
-            for (int i = 0; i < sessions.Count; i++)
+            try
             {
-                var handler = new SessionHandler(this);
-                sessions[i].RegisterEventClient(handler);
-                _handlers.Add(handler);
+                if (!enumerator.HasDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia)) return;
+                _device = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                _sessionManager = _device.AudioSessionManager;
+                _sessionManager.OnSessionCreated += OnSessionCreated;
+                var sessions = _sessionManager.Sessions;
+                // Reading Count enables new-session notifications in WASAPI.
+                var count = sessions.Count;
+                for (var i = 0; i < count; i++) TryAddSession(sessions[i]);
+            }
+            catch (COMException ex)
+            {
+                Trace.TraceWarning("Could not attach to the default audio endpoint: {0}", ex.Message);
             }
         }
-        catch
-        {
-        }
-    }
 
-    private void DetachSessions()
-    {
-        _handlers.Clear();
-        if (_sessionManager is not null) _sessionManager.OnSessionCreated -= OnSessionCreated;
-        _sessionManager = null;
-        try { _device?.Dispose(); } catch { }
-        _device = null;
-    }
-
-    private void OnSessionCreated(object? sender, IAudioSessionControl newSession)
-    {
-        // Fires on the session manager's COM thread; re-attaching here is a re-entrancy hazard, so marshal it off.
-        var ctx = _ctx;
-        if (ctx is null) return;
-        ctx.Post(_ =>
+        private void TryAddSession(AudioSessionControl session)
         {
-            lock (_gate)
+            try
             {
-                if (!_started) return;
-                AttachToDefaultDevice();
+                var id = session.GetSessionInstanceIdentifier;
+                if (!_sessions.Any(entry => entry.Id == id))
+                {
+                    session.RegisterEventClient(this);
+                    _sessions.Add((id, session));
+                    return;
+                }
             }
-            Reevaluate();
-        }, null);
-    }
-
-    /// <summary>Recompute aggregate playing state from the live sessions.</summary>
-    internal void Reevaluate()
-    {
-        bool active;
-        lock (_gate)
-        {
-            if (!_started) return;
-            active = AnySessionActive();
-        }
-        UpdatePlaying(active);
-    }
-
-    private bool AnySessionActive()
-    {
-        try
-        {
-            var sessions = _sessionManager?.Sessions;
-            if (sessions is null) return false;
-            for (int i = 0; i < sessions.Count; i++)
+            catch (COMException ex)
             {
-                if (sessions[i].State == AudioSessionState.AudioSessionStateActive) return true;
+                Trace.TraceWarning("Could not monitor an audio session: {0}", ex.Message);
+            }
+            DisposeSession(session);
+        }
+
+        private void DetachSessions()
+        {
+            foreach (var session in _sessions) DisposeSession(session.Control);
+            _sessions.Clear();
+
+            var manager = _sessionManager;
+            _sessionManager = null;
+            if (manager is not null) manager.OnSessionCreated -= OnSessionCreated;
+            var device = _device;
+            _device = null;
+            if (device is null) return;
+            try { device.Dispose(); }
+            catch (COMException ex)
+            {
+                // NAudio's finalizers retry these COM calls and can throw again after an endpoint disappears.
+                GC.SuppressFinalize(device);
+                if (manager is not null) GC.SuppressFinalize(manager);
+                Trace.TraceWarning("Could not detach from the previous audio endpoint: {0}", ex.Message);
             }
         }
-        catch
-        {
-        }
-        return false;
-    }
 
-    private void UpdatePlaying(bool playing)
-    {
-        lock (_gate)
+        private static void DisposeSession(AudioSessionControl session)
         {
-            if (!_started) return;
+            try { session.Dispose(); }
+            catch (COMException ex)
+            {
+                GC.SuppressFinalize(session);
+                Trace.TraceWarning("Could not unregister an audio session: {0}", ex.Message);
+            }
+        }
+
+        private bool AnySessionActive()
+        {
+            var active = false;
+            for (var i = _sessions.Count - 1; i >= 0; i--)
+            {
+                var session = _sessions[i].Control;
+                try
+                {
+                    var state = session.State;
+                    if (state == AudioSessionState.AudioSessionStateActive) active = true;
+                    if (state != AudioSessionState.AudioSessionStateExpired) continue;
+                }
+                catch (COMException ex)
+                {
+                    Trace.TraceWarning("Could not read an audio session: {0}", ex.Message);
+                }
+                _sessions.RemoveAt(i);
+                DisposeSession(session);
+            }
+            return active;
+        }
+
+        private void UpdatePlaying(bool playing, bool notify)
+        {
+            if (Volatile.Read(ref _stopped) != 0) return;
             if (playing)
             {
-                _stopTimer?.Dispose();
-                _stopTimer = null;
-                if (_isPlaying) return;
+                _stopAudioAt = null;
+                if (notify || !_isPlaying) onEvent(new SwitchEvent.AudioStarted(Category.Media));
                 _isPlaying = true;
-                Emit(new SwitchEvent.AudioStarted(Category.Media));
             }
-            else
+            else if (_isPlaying)
             {
-                if (!_isPlaying) return;
-                _stopTimer?.Dispose();
-                _stopTimer = new System.Threading.Timer(_ =>
-                {
-                    lock (_gate)
-                    {
-                        if (!_isPlaying) return;
-                        _isPlaying = false;
-                        Emit(new SwitchEvent.AudioStopped());
-                    }
-                }, null, StopDebounceMs, Timeout.Infinite);
+                var now = Environment.TickCount64;
+                _stopAudioAt ??= now + StopDebounceMs;
+                if (now < _stopAudioAt.Value) return;
+                _isPlaying = false;
+                _stopAudioAt = null;
+                onEvent(new SwitchEvent.AudioStopped());
             }
         }
-    }
 
-    private void Emit(SwitchEvent ev)
-    {
-        var ctx = _ctx;
-        var cb = _onEvent;
-        if (ctx is null || cb is null) return;
-        ctx.Post(_ => cb(ev), null);
-    }
-
-    // ---- IMMNotificationClient ----
-    public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
-    {
-        if (flow != DataFlow.Render || role != Role.Multimedia) return;
-        lock (_gate)
+        private void Wake()
         {
-            if (!_started) return;
-            AttachToDefaultDevice();
+            try { _wake.Set(); }
+            catch (ObjectDisposedException) { /* A late WASAPI callback raced worker shutdown. */ }
         }
-        Reevaluate();
-    }
 
-    public void OnDeviceStateChanged(string deviceId, DeviceState newState) { }
-    public void OnDeviceAdded(string pwstrDeviceId) { }
-    public void OnDeviceRemoved(string deviceId) { }
-    public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
+        private void OnSessionCreated(object sender, IAudioSessionControl session)
+        {
+            if (Volatile.Read(ref _stopped) != 0) return;
+            _newSessions.Enqueue((sender, session));
+            Wake();
+        }
 
-    private sealed class SessionHandler(WasapiAudioMonitor owner) : IAudioSessionEventsHandler
-    {
-        public void OnStateChanged(AudioSessionState state) => owner.Reevaluate();
-        public void OnSessionDisconnected(AudioSessionDisconnectReason disconnectReason) => owner.Reevaluate();
-        public void OnVolumeChanged(float volume, bool isMuted) { }
-        public void OnDisplayNameChanged(string displayName) { }
-        public void OnIconPathChanged(string iconPath) { }
-        public void OnChannelVolumeChanged(uint channelCount, IntPtr newVolumes, uint channelIndex) { }
+        public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+        {
+            if (flow != DataFlow.Render || role != Role.Multimedia) return;
+            Interlocked.Exchange(ref _refreshEndpoint, 1);
+            Wake();
+        }
+
+        public void OnStateChanged(AudioSessionState state) => Wake();
+        public void OnSessionDisconnected(AudioSessionDisconnectReason reason) => Wake();
+        public void OnDeviceStateChanged(string deviceId, DeviceState state) { }
+        public void OnDeviceAdded(string deviceId) { }
+        public void OnDeviceRemoved(string deviceId) { }
+        public void OnPropertyValueChanged(string deviceId, PropertyKey key) { }
+        public void OnVolumeChanged(float volume, bool muted) { }
+        public void OnDisplayNameChanged(string name) { }
+        public void OnIconPathChanged(string path) { }
+        public void OnChannelVolumeChanged(uint count, IntPtr volumes, uint index) { }
         public void OnGroupingParamChanged(ref Guid groupingId) { }
     }
 }

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 
 namespace PodSwitch.App.Platform;
 
@@ -9,14 +10,14 @@ namespace PodSwitch.App.Platform;
 internal sealed class PeerSwitchServer : IDisposable
 {
     private readonly Func<string> _peerHostProvider;
-    private readonly Func<Task<bool>> _releaseHandler;
+    private readonly Func<Task<string?>> _releaseHandler;
     private TcpListener? _listener;
     private CancellationTokenSource? _stop;
     private readonly SemaphoreSlim _releaseGate = new(1, 1);
     public bool IsRunning { get; private set; }
     public string? LastError { get; private set; }
 
-    public PeerSwitchServer(Func<string> peerHostProvider, Func<Task<bool>> releaseHandler)
+    public PeerSwitchServer(Func<string> peerHostProvider, Func<Task<string?>> releaseHandler)
     {
         _peerHostProvider = peerHostProvider;
         _releaseHandler = releaseHandler;
@@ -114,14 +115,22 @@ internal sealed class PeerSwitchServer : IDisposable
                 {
                     if (!await _releaseGate.WaitAsync(0, cancellationToken).ConfigureAwait(false))
                     {
-                        await RespondAsync(stream, 409, false, cancellationToken).ConfigureAwait(false);
+                        await RespondAsync(stream, 409, false, cancellationToken, PeerReleaseReason.Busy).ConfigureAwait(false);
                         return;
                     }
 
                     try
                     {
-                        var released = await _releaseHandler().WaitAsync(TimeSpan.FromSeconds(12), cancellationToken).ConfigureAwait(false);
-                        await RespondAsync(stream, released ? 200 : 409, released, cancellationToken).ConfigureAwait(false);
+                        string? failure;
+                        try
+                        {
+                            failure = await _releaseHandler().WaitAsync(TimeSpan.FromSeconds(12), cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException)
+                        {
+                            failure = PeerReleaseReason.Timeout;
+                        }
+                        await RespondAsync(stream, failure is null ? 200 : 409, failure is null, cancellationToken, failure).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -153,7 +162,7 @@ internal sealed class PeerSwitchServer : IDisposable
         catch { return false; }
     }
 
-    private static async Task RespondAsync(NetworkStream stream, int status, bool success, CancellationToken cancellationToken)
+    private static async Task RespondAsync(NetworkStream stream, int status, bool success, CancellationToken cancellationToken, string? failure = null)
     {
         var reason = status switch
         {
@@ -164,7 +173,9 @@ internal sealed class PeerSwitchServer : IDisposable
             409 => "Conflict",
             _ => "Error"
         };
-        var body = Encoding.UTF8.GetBytes($"{{\"success\":{success.ToString().ToLowerInvariant()}}}");
+        var body = failure is null
+            ? JsonSerializer.SerializeToUtf8Bytes(new { success })
+            : JsonSerializer.SerializeToUtf8Bytes(new { success, reason = failure });
         var header = Encoding.ASCII.GetBytes($"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
         await stream.WriteAsync(header, cancellationToken).ConfigureAwait(false);
         await stream.WriteAsync(body, cancellationToken).ConfigureAwait(false);

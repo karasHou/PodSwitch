@@ -84,12 +84,12 @@ final class ProcessPlaybackSignal {
     }
 
     private func addRunningListener(_ obj: AudioObjectID) {
-        var addr = Self.address(kAudioProcessPropertyIsRunning)
+        var addr = Self.address(kAudioProcessPropertyIsRunningOutput)
         AudioObjectAddPropertyListenerBlock(obj, &addr, DispatchQueue.main, listenerBlock)
     }
 
     private func removeRunningListener(_ obj: AudioObjectID) {
-        var addr = Self.address(kAudioProcessPropertyIsRunning)
+        var addr = Self.address(kAudioProcessPropertyIsRunningOutput)
         AudioObjectRemovePropertyListenerBlock(obj, &addr, DispatchQueue.main, listenerBlock)
     }
 

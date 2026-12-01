@@ -7,106 +7,130 @@ public class CoordinatorTests
 {
     private const string Target = "aa:bb:cc";
 
-    private sealed class FakeSettings(Config config) : ISettingsStore
+    private sealed class FakeSettings(bool automatic, bool peerEnabled = true) : ISettingsStore, IPeerSettingsStore
     {
-        public Config Current = config;
-        public Config CurrentConfig() => Current;
+        public Config CurrentConfig() => new(automatic, new HashSet<Category> { Category.Media }, Target);
+        public PeerSettings CurrentPeerSettings() => new(peerEnabled, "peer.example.ts.net", 8765);
     }
 
-    private sealed class FakeConnector : IBluetoothConnector
+    private sealed class FakeConnector : IBluetoothHandoff
     {
         public bool Paired = true;
-        public bool Active;
+        public int PairedChecks;
         public int ConnectCalls;
-        public bool IsPaired(string id) => Paired;
-        public bool IsActiveOutput(string id) => Active;
+        public bool IsPaired(string id)
+        {
+            PairedChecks++;
+            return Paired;
+        }
+        public bool IsActiveOutput(string id) => false;
         public void Connect(string id) => ConnectCalls++;
+        public Task<bool> DisconnectAndWaitAsync(string id, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<bool> ConnectAndWaitAsync(string id, CancellationToken ct = default)
+        {
+            ConnectCalls++;
+            return Task.FromResult(true);
+        }
     }
 
-    private sealed class FakeNotifier : INotifier
+    private sealed class FakePeer : IPeerSwitching
     {
-        public int AskShown;
-        public int AskCleared;
-        public void ShowAsk() => AskShown++;
-        public void ClearAsk() => AskCleared++;
+        public TaskCompletionSource<PeerCheckResult> Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls;
+        public Task<PeerCheckResult> ReleasePeerAsync(string host, int port, CancellationToken ct = default)
+        {
+            Calls++;
+            return Release.Task;
+        }
+        public Task<bool> CheckPeerAsync(string host, int port, CancellationToken ct = default) => Task.FromResult(true);
     }
 
-    private static Config Cfg(bool enabled = true, Mode mode = Mode.Steal, string? target = Target)
-        => new(enabled, mode, new HashSet<Category> { Category.Media }, target);
-
-    [Fact]
-    public void Steal_ConnectsOnAudioStarted()
+    private sealed class FakeNotifier : ISwitchFailureNotifier
     {
-        var con = new FakeConnector();
-        var co = new Coordinator(new FakeSettings(Cfg(mode: Mode.Steal)), con, new FakeNotifier());
-        co.Handle(new SwitchEvent.AudioStarted(Category.Media));
-        Assert.Equal(1, con.ConnectCalls);
-    }
-
-    [Fact]
-    public void Disabled_DoesNothing()
-    {
-        var con = new FakeConnector();
-        var no = new FakeNotifier();
-        var co = new Coordinator(new FakeSettings(Cfg(enabled: false)), con, no);
-        co.Handle(new SwitchEvent.AudioStarted(Category.Media));
-        Assert.Equal(0, con.ConnectCalls);
-        Assert.Equal(0, no.AskShown);
+        public TaskCompletionSource<string> Failure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void ShowFailure(string message) => Failure.TrySetResult(message);
     }
 
     [Fact]
-    public void Ask_NotifiesOnce_ThenSuppressedWhilePending()
+    public async Task ManualSwitch_WhenAutomaticDisabled_WaitsForPeerReleaseBeforeConnecting()
     {
-        var con = new FakeConnector();
-        var no = new FakeNotifier();
-        var co = new Coordinator(new FakeSettings(Cfg(mode: Mode.Ask)), con, no);
-        co.Handle(new SwitchEvent.AudioStarted(Category.Media));
-        co.Handle(new SwitchEvent.AudioStarted(Category.Media));
-        Assert.Equal(1, no.AskShown);
-        Assert.Equal(0, con.ConnectCalls);
+        var connector = new FakeConnector();
+        var peer = new FakePeer();
+        var coordinator = new Coordinator(new FakeSettings(automatic: false), connector, new FakeNotifier(), peer);
+        var switching = coordinator.HandleAsync(new SwitchEvent.SwitchHere());
+        Assert.Equal(1, peer.Calls);
+        Assert.Equal(0, connector.ConnectCalls);
+        peer.Release.SetResult(new(true, string.Empty));
+        await switching.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, connector.ConnectCalls);
+    }
+
+    [Theory]
+    [InlineData("等待另一台电脑回应超时。请先测试连接。")]
+    [InlineData("请在另一台电脑的蓝牙设置里断开耳机。")]
+    public async Task ManualSwitch_ShowsPeerGuidanceAndDoesNotConnectOnFailure(string guidance)
+    {
+        var connector = new FakeConnector();
+        var peer = new FakePeer();
+        var notifier = new FakeNotifier();
+        var coordinator = new Coordinator(new FakeSettings(automatic: false), connector, notifier, peer);
+        var switching = coordinator.HandleAsync(new SwitchEvent.SwitchHere());
+        peer.Release.SetResult(new(false, guidance));
+        var message = await notifier.Failure.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await switching.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(guidance, message);
+        Assert.Equal(0, connector.ConnectCalls);
     }
 
     [Fact]
-    public void Ask_ThenAccept_ClearsPromptAndConnects()
+    public async Task ManualSwitch_RequiresCrossDeviceSettings()
     {
-        var con = new FakeConnector();
-        var no = new FakeNotifier();
-        var co = new Coordinator(new FakeSettings(Cfg(mode: Mode.Ask)), con, no);
-        co.Handle(new SwitchEvent.AudioStarted(Category.Media));
-        co.Handle(new SwitchEvent.UserAcceptedSwitch());
-        Assert.Equal(1, no.AskShown);
-        Assert.Equal(1, no.AskCleared);
-        Assert.Equal(1, con.ConnectCalls);
+        var connector = new FakeConnector();
+        var notifier = new FakeNotifier();
+        var coordinator = new Coordinator(new FakeSettings(automatic: false, peerEnabled: false), connector, notifier);
+        await coordinator.HandleAsync(new SwitchEvent.SwitchHere());
+        Assert.Contains("Cross-device settings", await notifier.Failure.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, connector.ConnectCalls);
     }
 
     [Fact]
-    public void Ask_AudioStopped_ClearsPendingPrompt_ThenNotifiesAgain()
+    public async Task AudioStarted_DoesNotQueryBluetoothWhenAutomaticDisabled()
     {
-        var con = new FakeConnector();
-        var no = new FakeNotifier();
-        var co = new Coordinator(new FakeSettings(Cfg(mode: Mode.Ask)), con, no);
-        co.Handle(new SwitchEvent.AudioStarted(Category.Media));
-        co.Handle(new SwitchEvent.AudioStopped());
-        co.Handle(new SwitchEvent.AudioStarted(Category.Media));
-        Assert.Equal(2, no.AskShown);
-        Assert.True(no.AskCleared >= 1);
+        var connector = new FakeConnector();
+        var peer = new FakePeer();
+        var coordinator = new Coordinator(new FakeSettings(automatic: false), connector, new FakeNotifier(), peer);
+        await coordinator.HandleAsync(new SwitchEvent.AudioStarted(Category.Media));
+        Assert.Equal(0, peer.Calls);
+        Assert.Equal(0, connector.ConnectCalls);
+        Assert.Equal(0, connector.PairedChecks);
     }
 
     [Fact]
-    public void Accept_WhileUnpaired_NoConnect()
+    public async Task AudioStarted_ConnectsWhenAutomaticEnabled()
     {
-        var con = new FakeConnector { Paired = false };
-        var co = new Coordinator(new FakeSettings(Cfg(mode: Mode.Ask)), con, new FakeNotifier());
-        co.Handle(new SwitchEvent.UserAcceptedSwitch());
-        Assert.Equal(0, con.ConnectCalls);
+        var connector = new FakeConnector();
+        var peer = new FakePeer();
+        var coordinator = new Coordinator(new FakeSettings(automatic: true), connector, new FakeNotifier(), peer);
+        var switching = coordinator.HandleAsync(new SwitchEvent.AudioStarted(Category.Media));
+        peer.Release.SetResult(new(true, string.Empty));
+        await switching.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, connector.ConnectCalls);
     }
 
     [Fact]
-    public void Steal_AlreadyActive_DoesNotConnect()
+    public async Task ManualSwitch_IgnoresAnotherRequestUntilCurrentSwitchFinishes()
     {
-        var con = new FakeConnector { Active = true };
-        var co = new Coordinator(new FakeSettings(Cfg(mode: Mode.Steal)), con, new FakeNotifier());
-        co.Handle(new SwitchEvent.AudioStarted(Category.Media));
-        Assert.Equal(0, con.ConnectCalls);
+        var connector = new FakeConnector();
+        var peer = new FakePeer();
+        var coordinator = new Coordinator(new FakeSettings(automatic: true), connector, new FakeNotifier(), peer);
+
+        var switching = coordinator.HandleAsync(new SwitchEvent.SwitchHere());
+        await coordinator.HandleAsync(new SwitchEvent.AudioStarted(Category.Media)).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, connector.PairedChecks);
+        Assert.Equal(1, peer.Calls);
+
+        peer.Release.SetResult(new(true, string.Empty));
+        await switching.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, connector.ConnectCalls);
     }
 }

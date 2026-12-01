@@ -15,7 +15,6 @@ internal sealed class JsonSettingsStore : ISettingsStore, IPeerSettingsStore
     private sealed class Persisted
     {
         public bool Enabled { get; set; }
-        public Mode Mode { get; set; } = Mode.Ask;
         public string? TargetDeviceId { get; set; }
         public string? TargetDeviceName { get; set; }
         public bool PeerEnabled { get; set; }
@@ -28,7 +27,7 @@ internal sealed class JsonSettingsStore : ISettingsStore, IPeerSettingsStore
 
     public Config CurrentConfig()
     {
-        lock (_lock) return new Config(_state.Enabled, _state.Mode, AllMedia, _state.TargetDeviceId);
+        lock (_lock) return new Config(_state.Enabled, AllMedia, _state.TargetDeviceId);
     }
 
     public PeerSettings CurrentPeerSettings()
@@ -41,12 +40,10 @@ internal sealed class JsonSettingsStore : ISettingsStore, IPeerSettingsStore
     }
 
     public bool Enabled { get { lock (_lock) return _state.Enabled; } }
-    public Mode Mode { get { lock (_lock) return _state.Mode; } }
     public string? TargetDeviceId { get { lock (_lock) return _state.TargetDeviceId; } }
     public string? TargetDeviceName { get { lock (_lock) return _state.TargetDeviceName; } }
 
     public void SetEnabled(bool enabled) => Mutate(s => s.Enabled = enabled);
-    public void SetMode(Mode mode) => Mutate(s => s.Mode = mode);
     public void SetTarget(string? address, string? name) => Mutate(s =>
     {
         s.TargetDeviceId = address;

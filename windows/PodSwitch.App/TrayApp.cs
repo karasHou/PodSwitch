@@ -13,88 +13,134 @@ internal sealed class TrayApp : ApplicationContext
     private readonly WasapiAudioMonitor _monitor = new();
     private readonly Coordinator _coordinator;
     private readonly PeerSwitchServer _peerServer;
+    private readonly ToolStripMenuItem _automaticItem = new("Automatic switching");
+    private readonly ToolStripMenuItem _targetMenu = new("Target device");
+    private readonly ToolStripMenuItem _peerStatus = new() { Enabled = false };
+    private readonly ToolStripMenuItem _autostart = new("Start at login");
+    private IReadOnlyList<(string Address, string Name)>? _pairedDevices;
+    private bool _deviceRefreshInProgress;
+    private bool _deviceQueryFailed;
+    private volatile bool _closing;
 
     public TrayApp()
     {
         _ = _uiAnchor.Handle;
         _tray = new NotifyIcon { Icon = LoadTrayIcon(), Visible = true, Text = "PodSwitch" };
-        _notifier = new TrayNotifier(_tray);
+        _notifier = new TrayNotifier(_tray, _uiAnchor);
         _coordinator = new Coordinator(_settings, _bluetooth, _notifier, new PeerSwitchClient());
-        _notifier.AcceptRequested += () => _coordinator.Handle(new SwitchEvent.UserAcceptedSwitch());
-
         _peerServer = new PeerSwitchServer(
             () => _settings.CurrentPeerSettings().Host,
             async () =>
             {
                 var target = _settings.TargetDeviceId;
-                return target is not null && await _bluetooth.DisconnectAndWaitAsync(target).ConfigureAwait(false);
+                if (target is null) return PeerReleaseReason.NoTarget;
+                if (await _bluetooth.DisconnectAndWaitAsync(target).ConfigureAwait(false)) return null;
+                return _bluetooth.IsPaired(target) ? PeerReleaseReason.Bluetooth : PeerReleaseReason.NoTarget;
             });
         RefreshPeerServer();
 
-        _tray.ContextMenuStrip = new ContextMenuStrip();
-        _tray.ContextMenuStrip.Opening += (_, _) => RebuildMenu();
-        RebuildMenu();
-        _monitor.Start(ev => _coordinator.Handle(ev));
+        _tray.ContextMenuStrip = BuildMenu();
+        _monitor.Start(QueueSwitch);
+        RefreshPairedDevices();
     }
 
-    private void RebuildMenu()
+    private void QueueSwitch(SwitchEvent ev)
     {
-        var menu = _tray.ContextMenuStrip!;
-        menu.Items.Clear();
+        if (ev is not SwitchEvent.AudioStopped)
+            _ = Task.Run(() => _closing ? Task.CompletedTask : _coordinator.HandleAsync(ev));
+    }
 
-        var enabled = new ToolStripMenuItem("Enabled") { Checked = _settings.Enabled };
-        enabled.Click += (_, _) => _settings.SetEnabled(!_settings.Enabled);
-        menu.Items.Add(enabled);
-        menu.Items.Add(new ToolStripSeparator());
-
-        menu.Items.Add(new ToolStripMenuItem("When audio starts") { Enabled = false });
-        var steal = new ToolStripMenuItem("Switch automatically") { Checked = _settings.Mode == Mode.Steal };
-        steal.Click += (_, _) => _settings.SetMode(Mode.Steal);
-        menu.Items.Add(steal);
-        var ask = new ToolStripMenuItem("Ask me first") { Checked = _settings.Mode == Mode.Ask };
-        ask.Click += (_, _) => _settings.SetMode(Mode.Ask);
-        menu.Items.Add(ask);
-
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("Target device") { Enabled = false });
-        try
+    private ContextMenuStrip BuildMenu()
+    {
+        var menu = new ContextMenuStrip();
+        _automaticItem.Click += (_, _) =>
         {
-            var devices = _bluetooth.ListPairedDevices();
-            if (devices.Count == 0)
-            {
-                menu.Items.Add(new ToolStripMenuItem("No paired Bluetooth devices") { Enabled = false });
-            }
-            else
-            {
-                var current = Normalize(_settings.TargetDeviceId);
-                foreach (var (address, name) in devices)
-                {
-                    var item = new ToolStripMenuItem(name) { Checked = Normalize(address) == current };
-                    string a = address, n = name;
-                    item.Click += (_, _) => _settings.SetTarget(a, n);
-                    menu.Items.Add(item);
-                }
-            }
-        }
-        catch { menu.Items.Add(new ToolStripMenuItem("Bluetooth unavailable") { Enabled = false }); }
+            var automatic = !_settings.Enabled;
+            _settings.SetEnabled(automatic);
+            if (automatic) _monitor.NotifyIfPlaying();
+        };
+        menu.Items.Add(_automaticItem);
+        var switchHere = new ToolStripMenuItem("Switch to this device");
+        switchHere.Click += (_, _) => QueueSwitch(new SwitchEvent.SwitchHere());
+        menu.Items.Add(switchHere);
+
+        menu.Items.Add(new ToolStripSeparator());
+        _targetMenu.DropDownOpening += (_, _) => RebuildTargetMenu();
+        RebuildTargetMenu();
+        menu.Items.Add(_targetMenu);
 
         menu.Items.Add(new ToolStripSeparator());
         var peerSettings = new ToolStripMenuItem("Cross-device settings…");
         peerSettings.Click += (_, _) => ShowPeerSettings();
         menu.Items.Add(peerSettings);
-        var peerStatus = new ToolStripMenuItem(_peerServer.IsRunning ? "Peer service: listening" : "Peer service: unavailable")
-        {
-            Enabled = false
-        };
-        menu.Items.Add(peerStatus);
+        menu.Items.Add(_peerStatus);
 
         menu.Items.Add(new ToolStripSeparator());
-        var autostart = new ToolStripMenuItem("Start at login") { Checked = Autostart.IsEnabled() };
-        autostart.Click += (_, _) => Autostart.SetEnabled(!Autostart.IsEnabled());
-        menu.Items.Add(autostart);
+        _autostart.Click += (_, _) => Autostart.SetEnabled(!_autostart.Checked);
+        menu.Items.Add(_autostart);
         var quit = new ToolStripMenuItem("Quit PodSwitch");
         quit.Click += (_, _) => ExitApp();
         menu.Items.Add(quit);
+
+        menu.Opening += (_, _) =>
+        {
+            _automaticItem.Checked = _settings.Enabled;
+            _peerStatus.Text = _peerServer.IsRunning ? "Peer service: listening" : "Peer service: unavailable";
+            _autostart.Checked = Autostart.IsEnabled();
+            RefreshPairedDevices();
+        };
+        return menu;
+    }
+
+    private async void RefreshPairedDevices()
+    {
+        if (_closing || _deviceRefreshInProgress) return;
+        _deviceRefreshInProgress = true;
+        var previouslyLoaded = _pairedDevices is not null;
+        try
+        {
+            _pairedDevices = await Task.Run(_bluetooth.ListPairedDevices);
+            _deviceQueryFailed = false;
+        }
+        catch (Exception ex)
+        {
+            _deviceQueryFailed = true;
+            System.Diagnostics.Trace.TraceWarning("Could not list paired Bluetooth devices: {0}", ex.Message);
+        }
+        finally
+        {
+            _deviceRefreshInProgress = false;
+        }
+
+        // Do not move an item under the pointer when refreshing an already populated submenu.
+        if (!_closing && (!previouslyLoaded || !_targetMenu.DropDown.Visible))
+            RebuildTargetMenu();
+    }
+
+    private void RebuildTargetMenu()
+    {
+        var items = _targetMenu.DropDownItems;
+        while (items.Count > 0)
+        {
+            var oldItem = items[0];
+            items.RemoveAt(0);
+            oldItem.Dispose();
+        }
+        if (_pairedDevices is not { Count: > 0 } devices)
+        {
+            var status = _deviceQueryFailed ? "Bluetooth unavailable"
+                : _pairedDevices is null ? "Loading Bluetooth devices…" : "No paired Bluetooth devices";
+            items.Add(new ToolStripMenuItem(status) { Enabled = false });
+            return;
+        }
+
+        var current = Normalize(_settings.TargetDeviceId);
+        foreach (var (address, name) in devices)
+        {
+            var item = new ToolStripMenuItem(name) { Checked = Normalize(address) == current };
+            item.Click += (_, _) => _settings.SetTarget(address, name);
+            items.Add(item);
+        }
     }
 
     private void ShowPeerSettings()
@@ -103,7 +149,6 @@ internal sealed class TrayApp : ApplicationContext
         if (form.ShowDialog() != DialogResult.OK) return;
         _settings.SetPeerSettings(form.Settings);
         RefreshPeerServer();
-        RebuildMenu();
     }
 
     private void RefreshPeerServer()
@@ -116,6 +161,7 @@ internal sealed class TrayApp : ApplicationContext
 
     private void ExitApp()
     {
+        _closing = true;
         _monitor.Stop();
         _peerServer.Stop();
         _tray.Visible = false;
@@ -144,8 +190,10 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (disposing)
         {
+            _closing = true;
             _monitor.Stop();
             _peerServer.Stop();
+            _tray.ContextMenuStrip?.Dispose();
             _tray.Dispose();
             _uiAnchor.Dispose();
         }

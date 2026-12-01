@@ -49,8 +49,8 @@ So PodSwitch fills a genuinely empty niche.
 
 - 🎧 **Works with any Bluetooth audio device** — not tied to AirPods or any brand.
 - 🔀 **Audio‑triggered hand‑off** — the headphones follow wherever sound starts.
-- ⚙️ **Two modes, per device:** **Steal** (switch automatically) or **Ask**
-  (notify first, switch only if you tap).
+- ⚙️ **Desktop controls:** toggle automatic switching or switch to this device now.
+- 📱 **Android modes:** **Steal** (switch automatically) or **Ask** (notify first).
 - 🗂️ **Category filter (Android):** trigger on **Media**, **Calls**, and/or
   **Notifications** independently.
 - ✅ **Real verification:** after connecting it confirms the device actually
@@ -77,13 +77,11 @@ idle.
   - **Windows** uses WASAPI audio‑session notifications (`IAudioSessionEvents`) on
     the default render device.
   - All transitions are debounced so the engine sees one clean *idle→playing* event.
-- **A shared, pure decision engine.** Every platform implements the *same* pure
-  function `decide(event, config, status) → action`. It has no side effects and is
-  exhaustively unit‑tested (every mode × category × state) on all three. All platform
-  I/O lives behind small interfaces, so the logic is identical everywhere.
-- **Grabbing the device.** Because single‑point Bluetooth only streams to one host,
-  "stealing" just means force‑connecting on the active side; the other side drops
-  automatically — **no cross‑device coordination, no server, no network.**
+- **A pure decision engine.** Each platform separates switch decisions from
+  platform I/O, with tests for its supported modes and states.
+- **Grabbing the device.** With desktop cross-device switching enabled, the active
+  computer asks its Tailscale peer to release the headphones before connecting.
+  Android and desktop use without a peer connect directly.
   - **macOS:** `IOBluetooth` opens the connection; verified via the routed output.
   - **Android:** the A2DP profile is connected via the framework, verified against
     `BluetoothProfile.STATE_CONNECTED`.
@@ -173,17 +171,19 @@ dotnet publish PodSwitch.App -c Release -r win-x64 --self-contained `
 ## Usage
 
 - **Pick the target device** from your paired/bonded Bluetooth devices.
-- **Choose a mode:** *Switch automatically* (Steal) or *Ask me first* (Ask).
+- **macOS / Windows:** enable or disable *Automatic switching*, or select *Switch to
+  this device* to start a hand-off immediately. Manual switching works with automatic
+  switching disabled.
+- **Android:** choose *Switch automatically* (Steal) or *Ask me first* (Ask).
 - **Android only:** tick which audio categories should trigger a switch.
 - **Android Quick Settings tile:** pull down the shade → edit → add the *PodSwitch*
   tile to toggle the mode without opening the app.
-- **macOS menu bar / Windows system tray:** enable/disable, pick the mode, choose the
-  device (and on Windows, optionally start at login).
+- **macOS menu bar / Windows system tray:** choose the target device and configure
+  cross-device switching; Windows also supports starting at login.
 
 ## Known limitations
 
-- **Single‑active by design.** Whichever device connects wins and the other drops —
-  that's how the hand‑off works, and it's why no coordination is needed.
+- **Single‑active by design.** The headphones stream to one device at a time.
 - **Not instant.** A Bluetooth reconnect takes ~1–3 s on macOS/Android and ~5–10 s on
   Windows, so you may lose the first moment of audio when it switches. This is a
   property of Bluetooth (and, on Windows, the lack of a direct connect API) — not the app.

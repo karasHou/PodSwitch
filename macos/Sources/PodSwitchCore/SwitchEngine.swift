@@ -9,22 +9,17 @@ public enum SwitchEngine {
         config: Config,
         status: DeviceStatus
     ) -> SwitchAction {
-        guard config.enabled else { return .none }
         guard config.targetDeviceId != nil else { return .none }
 
         switch event {
         case .audioStarted(let category):
+            guard config.enabled else { return .none }
             guard config.enabledCategories.contains(category) else { return .none }
             guard status.targetPaired else { return .none }
             guard !status.targetActiveOutput else { return .none }
-            switch config.mode {
-            case .steal:
-                return .connect
-            case .ask:
-                return status.notificationPending ? .none : .notify
-            }
+            return .connect
 
-        case .userAcceptedSwitch:
+        case .switchToThisDevice:
             guard status.targetPaired else { return .none }
             guard !status.targetActiveOutput else { return .none }
             return .connect

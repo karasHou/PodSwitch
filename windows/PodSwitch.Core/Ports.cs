@@ -21,19 +21,13 @@ public interface IBluetoothHandoff : IBluetoothConnector
 
 public interface IPeerSwitching
 {
-    Task<bool> ReleasePeerAsync(string host, int port, CancellationToken cancellationToken = default);
+    Task<PeerCheckResult> ReleasePeerAsync(string host, int port, CancellationToken cancellationToken = default);
     Task<bool> CheckPeerAsync(string host, int port, CancellationToken cancellationToken = default);
 }
 
 public interface IPeerSettingsStore
 {
     PeerSettings CurrentPeerSettings();
-}
-
-public interface INotifier
-{
-    void ShowAsk();
-    void ClearAsk();
 }
 
 public interface ISwitchFailureNotifier

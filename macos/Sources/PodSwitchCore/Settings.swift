@@ -4,7 +4,6 @@ import Foundation
 public final class Settings: SettingsStore, PeerSettingsProviding {
     private enum Key {
         static let enabled = "podswitch.enabled"
-        static let mode = "podswitch.mode"
         static let address = "podswitch.target.address"
         static let name = "podswitch.target.name"
         static let peerEnabled = "podswitch.peer.enabled"
@@ -29,12 +28,10 @@ public final class Settings: SettingsStore, PeerSettingsProviding {
     public var config: Config {
         get {
             let enabled = defaults.object(forKey: Key.enabled) as? Bool ?? true
-            let mode = (defaults.string(forKey: Key.mode)).flatMap(Mode.init(rawValue:)) ?? .ask
-            return Config(enabled: enabled, mode: mode, enabledCategories: [.media], targetDeviceId: defaults.string(forKey: Key.address))
+            return Config(enabled: enabled, enabledCategories: [.media], targetDeviceId: defaults.string(forKey: Key.address))
         }
         set {
             defaults.set(newValue.enabled, forKey: Key.enabled)
-            defaults.set(newValue.mode.rawValue, forKey: Key.mode)
             if let address = newValue.targetDeviceId {
                 defaults.set(address, forKey: Key.address)
             } else {
